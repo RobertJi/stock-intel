@@ -14,7 +14,11 @@ UA = {"User-Agent": "Mozilla/5.0 (stock-intel personal research)"}
 
 @lru_cache(maxsize=2048)
 def daily(ticker: str, rng: str = "6mo") -> tuple[tuple[str, float, float, float, float, float], ...]:
-    """[(date, open, high, low, close, volume)],按日期升序;缺值的交易日跳过。"""
+    """[(date, open, high, low, close, volume)],按日期升序;缺值的交易日跳过。
+
+    Yahoo 常在收盘后几小时(偶尔到次日)把最新一根的 close 留空,这时用 meta 里的常规时段收盘价补上。
+    补不上的会被跳过,所以调用方要用 require_bar 确认最后一根就是该有的那天,不能默默用前一天的价格。
+    """
     r = requests.get(
         f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}",
         params={"range": rng, "interval": "1d", "includePrePost": "false"},
@@ -27,19 +31,34 @@ def daily(ticker: str, rng: str = "6mo") -> tuple[tuple[str, float, float, float
         return ()
     res = res[0]
     q = res["indicators"]["quote"][0]
-    tz_off = (res.get("meta") or {}).get("gmtoffset", -4 * 3600)
+    meta = res.get("meta") or {}
+    tz_off = meta.get("gmtoffset", -4 * 3600)
+    last_price, last_time = meta.get("regularMarketPrice"), meta.get("regularMarketTime")
+    last_day = datetime.fromtimestamp(last_time + tz_off, tz=timezone.utc).date().isoformat() if last_time else None
     rows = []
     for i, ts in enumerate(res["timestamp"]):
         o, h, lo, c, v = (q[k][i] for k in ("open", "high", "low", "close", "volume"))
+        d = datetime.fromtimestamp(ts + tz_off, tz=timezone.utc).date().isoformat()
+        if c is None and i == len(res["timestamp"]) - 1 and d == last_day:
+            c = last_price
         if None in (o, h, lo, c):
             continue
-        d = datetime.fromtimestamp(ts + tz_off, tz=timezone.utc).date().isoformat()
         rows.append((d, float(o), float(h), float(lo), float(c), float(v or 0)))
     # 盘中运行时 Yahoo 会把当天未收盘的 K 线也返回,丢掉,只用完整交易日
     now_et = datetime.now(ZoneInfo("America/New_York"))
     if rows and rows[-1][0] == now_et.date().isoformat() and (now_et.hour, now_et.minute) < (16, 15):
         rows.pop()
     return tuple(rows)
+
+
+class StaleData(RuntimeError):
+    """最新日线不是应有的交易日。"""
+
+
+def require_bar(ticker: str, rows: tuple | list, day: str) -> None:
+    last = rows[-1][0] if rows else None
+    if last != day:
+        raise StaleData(f"{ticker} 行情只到 {last or '无'}，应为 {day}")
 
 
 def features(ticker: str, spy: tuple | None = None) -> dict[str, Any] | None:

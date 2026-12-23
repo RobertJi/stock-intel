@@ -16,6 +16,9 @@ export async function middleware(req: NextRequest) {
   const password = process.env.SETTINGS_PASSWORD;
   const { pathname, search } = req.nextUrl;
 
+  // Vercel 定时任务没有登录 cookie,由接口自己校验 CRON_SECRET。
+  if (pathname === "/api/cron/swing") return NextResponse.next();
+
   if (!password) {
     // 未配置密码:生产环境拒绝访问,避免在无保护状态下公开;本地开发放行。
     if (process.env.NODE_ENV !== "production") return NextResponse.next();

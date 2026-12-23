@@ -66,12 +66,21 @@ export type HeatRow = { ticker: string; name: string; mentions: number; mentions
 
 const COLS = "id,ticker,name,as_of,created_at,kind,score,attention,market,plan,risk_flags,why,status,outcome";
 
+/** 信号出来时入场那天是否已经开盘(美东 9:30)。买不到的不计入战绩。 */
+function missedOpen(s: SwingSignal): boolean {
+  const entry = s.outcome?.trade?.entry_date;
+  if (!entry) return false;
+  const et = new Date(s.created_at).toLocaleString("sv-SE", { timeZone: "America/New_York" }); // YYYY-MM-DD HH:mm:ss
+  return et >= `${entry} 09:30:00`;
+}
+
 export async function getSwing(): Promise<{
   latestDate: string | null;
   rebound: SwingSignal[];
   hot: SwingSignal[];
   open: SwingSignal[];
   closed: SwingSignal[];
+  lateCount: number;
   hotHistory: SwingSignal[];
   mine: Set<string>;
   heat: { capturedAt: string | null; rows: HeatRow[] };
@@ -80,7 +89,7 @@ export async function getSwing(): Promise<{
     // 本地看界面用:读回测生成的样例数据,不连数据库
     const fs = await import("node:fs");
     const fx = JSON.parse(fs.readFileSync(process.env.SWING_FIXTURE, "utf8"));
-    return { ...fx, mine: new Set<string>(fx.mine ?? []) };
+    return { lateCount: 0, ...fx, mine: new Set<string>(fx.mine ?? []) };
   }
   const since = new Date(Date.now() - 120 * 86400_000).toISOString().slice(0, 10);
   const [{ data: sigs, error }, { data: pos }, { data: wl }, { data: lastSnap }] = await Promise.all([
@@ -117,25 +126,26 @@ export async function getSwing(): Promise<{
   }
 
   const rebounds = all.filter((s) => s.kind === "rebound");
+  const closed = rebounds.filter((s) => s.status === "time" || s.status === "stop");
   return {
     latestDate,
     rebound: rebounds.filter((s) => s.as_of === latestDate),
     hot: all.filter((s) => s.kind === "hot" && s.as_of === latestDate),
     open: rebounds.filter((s) => s.as_of !== latestDate && (s.status === "open" || s.status === "entered")),
-    closed: rebounds.filter((s) => s.status === "time" || s.status === "stop"),
+    closed: closed.filter((s) => !missedOpen(s)),
+    lateCount: closed.filter(missedOpen).length,
     hotHistory: all.filter((s) => s.kind === "hot" && s.outcome?.t5),
     mine,
     heat,
   };
 }
 
-// 回测结论(scripts/swing/backtest.py,2026-07-01 至 09-26,全市场 7132 只美股)
+// 回测结论,口径见 docs/swing-backtest-2026-09.md。
+// rebound 用 2026-10-13 复测(v5.1);hot / spikeOnly 是 9 月全市场回测。
 export const BACKTEST = {
-  period: "2026-07-01 至 2026-09-26",
-  universe: "SEC 登记的全部纽交所 / 纳斯达克股票（7132 只，不按当前热度挑）",
-  rebound: { n: 217, win: 0.65, avg: 0.0402, excess: 0.0339, pf: 2.73, perDayExcess: 0.0129, exTop5Avg: 0.0022 },
-  hot: { n: 415, t5Excess: -0.0133, t10Excess: -0.0189, beat: 0.46 },
-  spikeOnly: { n: 2842, t5Excess: -0.0029, beat: 0.45 },
+  rebound: { period: "2026-07-16 至 10-12", n: 152, win: 0.64, excess: 0.0362, perDayExcess: 0.0116, pairedExcess: 0.0005 },
+  hot: { n: 415, t5Excess: -0.0133, t10Excess: -0.0189 },
+  spikeOnly: { period: "2026-07-01 至 09-26", n: 2842, t5Excess: -0.0029, beat: 0.45 },
 };
 
 export function pct(v: number | null | undefined, digits = 1, signed = true): string {
