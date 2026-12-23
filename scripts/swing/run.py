@@ -1,6 +1,6 @@
 """v5 波段管道。
 
-    python -m scripts.swing.run signals [--dry-run]   # 美股开盘前:采集热度 → 选股 → 交易计划 → 推送
+    python -m scripts.swing.run signals [--dry-run]   # 美股开盘前:采集热度 → 选股 → 纸面计划 → 推送
     python -m scripts.swing.run track   [--dry-run]   # 收盘后:按日线给所有信号记账
     python -m scripts.swing.run snapshot              # 只存热度快照(自建历史)
 
@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ..radar import db, llm, notify
-from . import market, risk, signal, sources
+from . import market, risk, sessions, signal, sources
 
 MAX_CANDIDATES = int(__import__("os").environ.get("SWING_MAX_CANDIDATES", "250"))
 
@@ -101,7 +101,8 @@ def complete_days(daily: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted([d for d in daily if d.get("date") and d["date"] < today], key=lambda d: d["date"])
 
 
-def build_signal(ticker: str, name: str, spy: tuple) -> dict[str, Any] | None:
+def build_signal(ticker: str, name: str, spy: tuple, session: str) -> dict[str, Any] | None:
+    """session:讨论日当天或之前最近的交易日,行情必须正好到这一天。"""
     red = sources.adanos_stock("reddit", ticker, 30)
     if not red.get("found", True):
         return None
@@ -114,6 +115,7 @@ def build_signal(ticker: str, name: str, spy: tuple) -> dict[str, Any] | None:
         return None
     # 与回测同口径:D 日(UTC)的讨论量配 D 日及以前的最后一个收盘
     rows = [r for r in market.daily(ticker.replace(".", "-")) if r[0] <= att["date"]]
+    market.require_bar(ticker, rows, session)
     mkt = market.features_from_rows(rows, [r for r in spy if r[0] <= att["date"]])
     res = signal.classify(ticker, att, mkt, None)
     if not res:
@@ -172,40 +174,43 @@ def _mark_ran(day: str, info: dict[str, Any]) -> None:
                                        "extra": info}], upsert_on="source,ticker,captured_at")
 
 
-def entry_day(as_of: str) -> str:
-    """as_of 之后的下一个工作日(不含美股节假日,够用来判断是否已错过开盘)。"""
-    d = datetime.fromisoformat(as_of).date() + timedelta(days=1)
-    while d.weekday() >= 5:
-        d += timedelta(days=1)
-    return d.isoformat()
-
-
 def missed_open(as_of: str) -> bool:
-    return _now() >= datetime.fromisoformat(entry_day(as_of) + "T13:30:00+00:00")
+    return _now() >= sessions.open_utc(sessions.next_session(as_of))
 
 
 def signals(dry_run: bool) -> None:
     day = _mention_day()
     if not dry_run and _already_ran(day):
         print(f"signals: mention day {day} already processed, skip")
+        deliver()  # 上一次没发出去的在这里补发
         return
     snap = snapshot(dry_run)
     if not sources.adanos_enabled():
         print("signals: ADANOS_API_KEY 未配置，只存了 ApeWisdom 快照")
         return
+    # 最新收盘没到位就停下报警,等下一次触发重试;不能拿前一天的价格配今天的讨论量
+    session = sessions.last_session(day)
     spy = market.daily("SPY")
+    market.require_bar("SPY", [r for r in spy if r[0] <= day], session)
     cands = candidates(snap["ape"], snap["trending"])
     print(f"candidates: {len(cands)} → {', '.join(t for t, _ in cands)}")
     found: list[dict[str, Any]] = []
+    stale: list[str] = []
     for t, name in cands:
         try:
-            s = build_signal(t, name, spy)
+            s = build_signal(t, name, spy, session)
+        except market.StaleData as e:
+            print(f"  {e}")
+            stale.append(t)
+            continue
         except Exception as e:  # noqa: BLE001
             print(f"  {t}: failed ({e})")
             continue
         if s:
             found.append(s)
         time.sleep(0.2)
+    if len(stale) >= 5 and len(stale) > len(found):  # 个别停牌正常,成批缺行情就不出信号
+        raise market.StaleData(f"{len(stale)} 只候选缺 {session} 的行情：{', '.join(stale[:10])}")
     found.sort(key=lambda s: -s["score"])
     hot_explained = 0
     for s in found:
@@ -222,7 +227,7 @@ def signals(dry_run: bool) -> None:
     if found:
         db.insert("swing_signals", found, upsert_on="ticker,as_of")
     deliver()
-    _mark_ran(day, {"signals": len(found), "rebound": n_reb, "adanos_remaining": sources.quota["remaining"], "finished_at": _ts(_now())})
+    _mark_ran(day, {"signals": len(found), "rebound": n_reb, "adanos_remaining": sources.quota["remaining"], "stale": stale, "finished_at": _ts(_now())})
 
 
 # ---------------------------------------------------------------------------
@@ -269,20 +274,39 @@ def track(dry_run: bool) -> None:
 # 4. 推送
 # ---------------------------------------------------------------------------
 
-def _fmt_rebound(s: dict[str, Any]) -> str:
-    p = s["plan"]
-    risk_hi = [f["label"] for f in s.get("risk_flags") or [] if f["severity"] == "high"]
-    reasons = (s.get("attention") or {}).get("reasons") or []
-    lines = [f"🔄 恐慌反弹 {s['ticker']} {s.get('name') or ''}", "；".join(reasons)]
-    if s.get("why"):
-        lines.append(f"为什么热：{s['why']}")
-    ed = entry_day(s["as_of"])
-    lines.append(f"计划：{ed}（美东）开盘买入，持有到{p['exit']}；跌破 {p['stop']} 止损（−{p['risk_pct']*100:.0f}%，防极端情况）")
-    if missed_open(s["as_of"]):
-        lines.append("⏰ 这条信号出得晚了，入场那天已经开盘，只做纸面记录。")
-    if risk_hi:
-        lines.append("⚠️ " + "、".join(risk_hi) + "（这种情况建议跳过）")
-    lines.append("回测：同类信号 5 天后平均跑赢大盘约 3%，胜率约 65%，但收益集中在少数大跌日。纸面跟踪中。")
+def _record() -> str:
+    """反弹信号的真实纸面战绩;错过开盘才出的信号买不到,不算。"""
+    rows = db.get("swing_signals", "select=created_at,outcome&kind=eq.rebound&status=in.(time,stop)&order=as_of.desc&limit=1000")
+    trades = []
+    for r in rows:
+        t = (r.get("outcome") or {}).get("trade") or {}
+        if t.get("excess") is None or not t.get("entry_date"):
+            continue
+        if datetime.fromisoformat(r["created_at"].replace("Z", "+00:00")) < sessions.open_utc(t["entry_date"]):
+            trades.append(t)
+    if not trades:
+        return "纸面战绩：还没有平仓记录。"
+    win = sum(t["ret"] > 0 for t in trades) / len(trades)
+    exc = st_mean([t["excess"] for t in trades])
+    return f"纸面战绩：{len(trades)} 笔，胜率 {win*100:.0f}%，平均{'跑赢' if exc >= 0 else '跑输'}大盘 {abs(exc)*100:.1f}%。"
+
+
+def _fmt_rebounds(sigs: list[dict[str, Any]]) -> str:
+    """反弹信号只作观察,合成一条发,不给买入计划。"""
+    lines = [f"👀 恐慌反弹观察（{len(sigs)} 只）：只记录，不建议买入"]
+    for s in sigs:
+        a, m = s.get("attention") or {}, s.get("market") or {}
+        line = f"{s['ticker']}：{s['as_of'][5:]} 跌 {abs(m.get('ret1') or 0)*100:.1f}%，讨论放大 {a.get('accel') or 0:.1f} 倍"
+        risk_hi = [f["label"] for f in s.get("risk_flags") or [] if f["severity"] == "high"]
+        if risk_hi:
+            line += "，⚠️ " + "、".join(risk_hi)
+        if missed_open(s["as_of"]):
+            line += "（出晚了，已开盘，不计入战绩）"
+        lines.append(line)
+    try:
+        lines.append(_record())
+    except Exception as e:  # noqa: BLE001
+        print(f"  record failed: {e}")
     return "\n".join(lines)
 
 
@@ -291,7 +315,7 @@ def _fmt_hot(s: dict[str, Any]) -> str:
     lines = [f"🔥 过热提醒 {s['ticker']} {s.get('name') or ''}（你持有或关注）", "；".join(reasons)]
     if s.get("why"):
         lines.append(f"为什么热：{s['why']}")
-    lines.append("回测：热度放大 + 已大涨的票，之后 5–10 天平均跑输大盘 1–2%。别追，持有的可以考虑先减一些。")
+    lines.append("历史上这类票之后 5–10 个交易日平均跑输大盘。别追，持有的可以考虑先减一些。")
     return "\n".join(lines)
 
 
@@ -305,19 +329,25 @@ def deliver() -> int:
             mine |= {r["ticker"].upper() for r in db.get(table, "select=ticker")}
         except Exception:  # noqa: BLE001
             pass
-    pending = db.get("swing_signals", "select=*&delivered=eq.false&order=score.desc&limit=30")
+    pending = db.get("swing_signals", "select=*&delivered=eq.false&order=score.desc&limit=100")
+    fresh = [s for s in pending if s["as_of"] >= fresh_cutoff]
+    rebounds = [s for s in fresh if s["kind"] == "rebound"]
+    hot = [s for s in fresh if s["kind"] == "hot" and s["ticker"] in mine]
+    batches = [(_fmt_hot(s), [s]) for s in hot]
+    if rebounds:
+        batches.append((_fmt_rebounds(rebounds), rebounds))
+    # 发送失败的保留 delivered=false,下一次触发补发(超过 4 天的不再发)
+    waiting: set[str] = set()
     sent = 0
-    for s in pending:
-        msg = None
-        if s["as_of"] >= fresh_cutoff:
-            if s["kind"] == "rebound":
-                msg = _fmt_rebound(s)
-            elif s["kind"] == "hot" and s["ticker"] in mine:
-                msg = _fmt_hot(s)
-        if msg and notify.send(msg):
+    for msg, group in batches:
+        if notify.send(msg):
             sent += 1
-        db.update("swing_signals", f"id=eq.{s['id']}", {"delivered": True})
-    print(f"deliver: {sent} pushed")
+        else:
+            waiting |= {s["id"] for s in group}
+    for s in pending:
+        if s["id"] not in waiting:
+            db.update("swing_signals", f"id=eq.{s['id']}", {"delivered": True})
+    print(f"deliver: {sent} pushed, {len(waiting)} signals kept for retry")
     return sent
 
 
@@ -329,10 +359,11 @@ def main() -> None:
         db.require_env()
     try:
         {"signals": signals, "track": track, "snapshot": snapshot}[mode](dry)
-    except Exception:
+    except Exception as e:
         traceback.print_exc()
         if not dry:
-            notify.send(f"⚠️ stock-intel 波段管道（{mode}）失败，看 Actions 日志")
+            why = f"：{e}" if isinstance(e, market.StaleData) else "，看 Actions 日志"
+            notify.send(f"⚠️ stock-intel 波段管道（{mode}）没跑成{why}")
         raise
 
 

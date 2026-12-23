@@ -19,6 +19,7 @@ import requests
 
 from . import alert as alert_mod
 from . import config, db, llm, notify, outcome, reason, score, synthesize, triage
+from ..swing import sessions
 from .collectors import benchmarks, events_bridge, hackernews, news_rss, price_moves, reddit
 
 COLLECTORS = [news_rss, price_moves, benchmarks, events_bridge, reddit, hackernews]
@@ -76,6 +77,40 @@ def _ts(dt: datetime) -> str:
 
 
 def watchdog() -> None:
+    """Check both pipelines; one check failing must not hide the other."""
+    errors = []
+    for check in (_watch_radar, _watch_swing):
+        try:
+            check()
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            errors.append(e)
+    if errors:
+        raise SystemExit(1)
+
+
+def _watch_swing() -> None:
+    """交易日 11:00 UTC 后,前一天讨论量对应的波段信号还没跑成就报警,每天只报一次。"""
+    now = datetime.now(timezone.utc)
+    if now.hour < 11 or not sessions.is_session(now.date()):
+        return
+    day = (now - timedelta(days=1)).date().isoformat()
+    key = f"ticker=eq._&captured_at=eq.{day}T00:00:00Z&limit=1"
+    if db.get("attention_snapshots", f"select=id&source=eq.swing_run&{key}"):
+        print(f"watchdog: swing ok ({day})")
+        return
+    if db.get("attention_snapshots", f"select=id&source=eq.swing_watchdog&{key}"):
+        print(f"watchdog: swing missing ({day}), already alerted")
+        return
+    late = now >= sessions.open_utc(now.date().isoformat())
+    msg = f"⚠️ stock-intel 波段信号今天还没跑成（讨论日 {day}），{'美股已开盘' if late else '美股快开盘了'}。可到 Actions → Swing Pipeline 手动运行。"
+    print(msg)
+    if notify.send(msg):
+        db.insert("attention_snapshots", [{"source": "swing_watchdog", "ticker": "_", "captured_at": f"{day}T00:00:00Z"}],
+                  upsert_on="source,ticker,captured_at")
+
+
+def _watch_radar() -> None:
     """Alert if no successful pipeline run within STALE_ALERT_HOURS."""
     rows = db.get("pipeline_runs", "select=finished_at&status=eq.ok&order=finished_at.desc&limit=1")
     last = rows[0]["finished_at"] if rows else None
